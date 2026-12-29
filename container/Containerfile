@@ -1,0 +1,60 @@
+FROM docker.io/library/archlinux:base-20261206.0.635019@sha256:0324bd70c1c4b19f8fbaf4e3e288445ca85fda2b511567e8696e6c395e6c6917
+
+RUN <<'EOF'
+set -eu
+pacman -Syu --noconfirm
+# Use Arch's current WoW64 runtime dependencies, not its Wine executable.
+pacman -S --noconfirm --needed wine
+pacman -Rdd --noconfirm wine
+pacman -S --noconfirm --needed mesa libglvnd vulkan-radeon vulkan-intel vulkan-icd-loader vulkan-mesa-implicit-layers gnutls libpulse \
+    alsa-lib alsa-plugins cabextract unzip 7zip curl ca-certificates procps-ng \
+    libxcomposite xorg-xdpyinfo mesa-utils vulkan-tools noto-fonts ttf-liberation
+if [ ! -f /usr/share/i18n/locales/en_US ]; then
+    sed -i '/^NoExtract/d' /etc/pacman.conf
+    pacman -S --noconfirm glibc
+fi
+sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+locale-gen
+locale -a | grep -iq '^en_US\.utf8$'
+pacman -Scc --noconfirm
+EOF
+ENV LANG=en_US.UTF-8
+
+RUN <<'EOF'
+set -eu
+fetch() {
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$2" "$1"
+    echo "$3  $2" | sha256sum -c -
+}
+mkdir -p /opt/wine /opt/dxvk
+fetch https://github.com/Kron4ek/Wine-Builds/releases/download/11.19/wine-11.19-staging-amd64-wow64.tar.xz \
+    /tmp/wine.tar.xz c89f69cf22f6664e3791210fa3b40c6e9e6d2e27a9aaa466f5a26d9c56664a09
+tar -xJf /tmp/wine.tar.xz -C /opt/wine --strip-components=1
+cd /opt/wine/share/wine
+mkdir -p mono gecko
+addons=https://dl.winehq.org/wine
+fetch "$addons/wine-mono/11.3.0/wine-mono-11.3.0-x86.msi" \
+    mono/wine-mono-11.3.0-x86.msi df2dfc1665c2511882e7cabd56eafd0c0a3d94e5a7e86f969277f6c189d418d3
+fetch "$addons/wine-gecko/2.47.4/wine-gecko-2.47.4-x86.msi" \
+    gecko/wine-gecko-2.47.4-x86.msi 26cecc47706b091908f7f814bddb074c61beb8063318e9efc5a7f789857793d6
+fetch "$addons/wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.msi" \
+    gecko/wine-gecko-2.47.4-x86_64.msi e590b7d988a32d6aa4cf1d8aa3aa3d33766fdd4cf4c89c2dcc2095ecb28d066f
+fetch https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz \
+    /tmp/dxvk.tar.gz 40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608
+tar -xzf /tmp/dxvk.tar.gz -C /opt/dxvk --strip-components=1
+rm /tmp/wine.tar.xz /tmp/dxvk.tar.gz
+# The 20260125 release predates the webview2 verb.
+fetch https://raw.githubusercontent.com/Winetricks/winetricks/f3890f670867b5ffbc3938726db45c0f7d16c8ba/src/winetricks \
+    /usr/local/bin/winetricks 672a1ff4442e8691a3ffc0e6860137e201a1d1227e9b3044245f1731e9e9837e
+chmod 0755 /usr/local/bin/winetricks
+EOF
+
+# Docker supplies the desktop UID:GID at run time. Wine uses USER/HOME for
+# the Windows account even when that numeric UID isn't in /etc/passwd.
+ENV PATH=/opt/wine/bin:$PATH WINEPREFIX=/data/prefix WINEARCH=win64 HOME=/data/home \
+    USER=fusion LOGNAME=fusion WINEDEBUG=fixme-all WINEESYNC=1 QTWEBENGINE_DISABLE_SANDBOX=1 \
+    QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox XDG_CACHE_HOME=/data/home/.cache
+COPY --chmod=0755 bin/ /opt/fusion/bin/
+COPY --chmod=0755 xdg-open /usr/local/bin/xdg-open
+COPY NMachineSpecificOptions.xml /opt/fusion/share/
+USER nobody

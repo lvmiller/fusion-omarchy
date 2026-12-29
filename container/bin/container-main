@@ -1,0 +1,92 @@
+#!/usr/bin/bash
+set -uo pipefail
+# shellcheck source=container/bin/fusion-lib.sh
+source /opt/fusion/bin/fusion-lib.sh
+# An early startup failure must also remove the per-launch Xauthority file.
+# shellcheck disable=SC2329
+cleanup_auth() {
+    if [[ ${XAUTHORITY:-} =~ ^/data/run/Xauthority[.][a-zA-Z0-9]{10}$ ]]; then
+        rm -f -- "$XAUTHORITY"
+    fi
+}
+trap cleanup_auth EXIT
+log_to fusion
+if ! vendor_file "$STAMPS/installed" || ! has_modeler; then
+    echo 'fusion: installation incomplete; check install.sh --check in your reviewed checkout'
+    exit 3
+fi
+
+login_loop() {
+    local url exe
+    exec 4<>/data/run/login || return 1
+    while IFS= read -r url <&4; do
+        if [[ ! $url =~ ^adskidmgr:[^[:space:][:cntrl:]]+$ || ${#url} -gt 8192 ]]; then
+            echo 'fusion: rejected malformed sign-in callback'
+        elif exe=$(find_idmgr); then
+            wine "$exe" "$url" 4>&- &
+        else
+            echo 'fusion: Autodesk Identity Manager not found'
+        fi
+    done
+}
+
+# Called by the EXIT trap, including on SIGTERM from Docker.
+# shellcheck disable=SC2329
+cleanup() {
+    if [[ -n ${watcher:-} ]]; then
+        kill "$watcher" 2>/dev/null || :
+        wait "$watcher" 2>/dev/null || :
+    fi
+    kill "$heartbeat" "$login" 2>/dev/null || :
+    wait "$heartbeat" "$login" 2>/dev/null || :
+    rm -f /data/run/container.alive
+    cleanup_auth
+}
+
+# Software Qt Quick works around a black sign-in page on Radeon under Wine.
+# Wine maps WINEQT_QUICK_BACKEND to QT_QUICK_BACKEND for Windows processes.
+# This setting applies to Qt Quick. The modeling renderer is configured separately.
+case ${FUSION_QT-software} in
+    software)
+        export QT_QUICK_BACKEND=software WINEQT_QUICK_BACKEND=software
+        unset QSG_RHI_BACKEND ;;
+    opengl)
+        unset QT_QUICK_BACKEND WINEQT_QUICK_BACKEND
+        export QSG_RHI_BACKEND=opengl ;;
+    *) echo 'fusion: invalid Qt mode' >&2; exit 2 ;;
+esac
+
+launcher=$(find_launcher_dir) || { echo "fusion: no launcher under $PROD"; exit 3; }
+idmgr=$(find_idmgr) || { echo 'fusion: Autodesk Identity Manager not found'; exit 3; }
+cd "$launcher" || exit 3
+(while :; do touch /data/run/container.alive; sleep 10; done) &
+heartbeat=$!
+login_loop &
+login=$!
+trap cleanup EXIT
+# Bash only runs signal traps promptly while waiting with the wait builtin.
+trap 'wineserver -k; exit 143' TERM INT
+wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "${FUSION_DPI:-96}" /f &
+wait "$!" || exit 1
+# Fusion 2707 calls C++ functions missing or stubbed in Wine 11.19.
+# Only Fusion should use its bundled runtime, never the launcher or SSO.
+wine reg add 'HKCU\Software\Wine\AppDefaults\Fusion360.exe\DllOverrides' \
+    /v msvcp140 /t REG_SZ /d native,builtin /f &
+wait "$!" || exit 1
+# With the native runtime, cold SSO startup can exceed Fusion's 15 s timeout.
+wine "$idmgr" --process_name Autodesk.IDSDK.DefaultProcess-v2 \
+    --server_name Autodesk.IDSDK.DefaultServer-v2 &
+if [[ -n ${FUSION_DESKTOP:-} ]]; then
+    wine explorer "/desktop=Fusion,$FUSION_DESKTOP" "$PWD/FusionLauncher.exe" &
+else
+    wine ./FusionLauncher.exe &
+fi
+launcher_pid=$!
+stop_on_exit &
+watcher=$!
+wait "$launcher_pid"
+rc=$?
+# The launcher can exit long before the actual application.
+wineserver -w &
+wait "$!" || exit 1
+exit "$rc"

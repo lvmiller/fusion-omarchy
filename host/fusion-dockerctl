@@ -1,0 +1,255 @@
+#!/usr/bin/bash -p
+set -euo pipefail
+export PATH=/usr/bin LC_ALL=C
+readonly IMAGE=fusion-omarchy:0.1.0-1 BUILD_DIR=/usr/share/fusion-omarchy/build
+readonly LABEL=io.github.lvmiller.fusion-omarchy
+cd /
+
+die() { printf 'fusion-dockerctl: %s\n' "$2" >&2; exit "$1"; }
+usage() {
+    die 2 'usage: fusion-dockerctl [--dry-run [--data-dir DIR]] <build|install|start|stop|status|check-stopped|diag> [--display :N[.screen]] [--dpi N] [--desktop WxH] [--gpu mesa|nvidia] [--qt software|opengl] [--mesa-pci DDDD:BB:DD.F] [--xauth basename]'
+}
+identity_error() { die 1 'must be run via sudo or pkexec by a regular user'; }
+
+dry=0
+base=''
+if [[ ${1:-} == --dry-run ]]; then dry=1; shift; fi
+if [[ ${1:-} == --data-dir ]]; then
+    (( dry )) || die 2 '--data-dir requires --dry-run'
+    (( EUID != 0 )) || die 2 '--data-dir is for unprivileged tests only'
+    [[ ${2:-} == /* ]] || usage
+    base=$2
+    shift 2
+fi
+(( dry || EUID == 0 )) || identity_error
+if [[ -v PKEXEC_UID ]]; then
+    [[ ! -v SUDO_UID && ! -v SUDO_USER && ! -v SUDO_GID && $PKEXEC_UID =~ ^[1-9][0-9]*$ ]] || identity_error
+    caller=$PKEXEC_UID
+else
+    [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ && -n ${SUDO_USER:-} ]] || identity_error
+    caller=$SUDO_UID
+fi
+account=$(getent passwd "$caller") || identity_error
+IFS=: read -r user _ uid gid _ home _ <<< "$account"
+[[ $uid == "$caller" && $gid =~ ^[1-9][0-9]*$ && $home == /* && $home != / ]] || identity_error
+if [[ ! -v PKEXEC_UID ]]; then [[ $user == "$SUDO_USER" && $gid == "$SUDO_GID" ]] || identity_error; fi
+readonly NAME=fusion-omarchy-$uid
+
+case ${1:-} in
+    build|install|start|stop|status|check-stopped|diag) action=$1; shift ;;
+    *) usage ;;
+esac
+case $action in
+    start|install|diag) ;;
+    *) (( $# == 0 )) || usage ;;
+esac
+disp='' desktop='' dpi=96 gpu=mesa mesa_pci='' xauth='' qt=''
+while (( $# )); do
+    case $1 in
+        --display)
+            [[ ${2:-} =~ ^:[0-9]{1,4}([.][0-9]{1,2})?$ ]] || die 2 'invalid --display'
+            disp=$2 ;;
+        --gpu)
+            [[ ${2:-} == mesa || ${2:-} == nvidia ]] || die 2 'invalid --gpu'
+            gpu=$2 ;;
+        --qt)
+            [[ ${2:-} == software || ${2:-} == opengl ]] || die 2 'invalid --qt'
+            case $action in start|install|diag) ;; *) die 2 '--qt requires a graphics action' ;; esac
+            qt=$2 ;;
+        --mesa-pci)
+            [[ ${2:-} =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f][.][0-7]$ ]] || die 2 'invalid --mesa-pci'
+            mesa_pci=$2 ;;
+        --xauth)
+            # Only a basename inside the existing data mount, never a new host mount.
+            [[ ${2:-} =~ ^Xauthority[.][a-zA-Z0-9]{10}$ ]] || die 2 'invalid --xauth'
+            xauth=$2 ;;
+        --dpi)
+            [[ ${2:-} =~ ^[1-9][0-9]{1,2}$ ]] || die 2 'invalid --dpi'
+            (( $2 >= 96 && $2 <= 384 )) || die 2 'invalid --dpi'
+            dpi=$2 ;;
+        --desktop)
+            [[ ${2:-} =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || die 2 'invalid --desktop'
+            desktop=$2 ;;
+        --data-dir) die 2 '--data-dir requires --dry-run' ;;
+        *) usage ;;
+    esac
+    shift 2
+done
+if [[ $mesa_pci ]]; then
+    [[ $gpu == mesa ]] || die 2 '--mesa-pci requires Mesa'
+    device=/sys/bus/pci/devices/$mesa_pci
+    render=''
+    if [[ -r $device/vendor ]]; then
+        mesa_vendor=$(<"$device/vendor")
+        case $mesa_vendor in
+            0x1002|0x8086)
+                for node in "$device"/drm/renderD*; do
+                    [[ -d $node && -c /dev/dri/${node##*/} ]] || continue
+                    render=$node
+                    break
+                done ;;
+        esac
+    fi
+    [[ $render ]] || die 2 'no supported Mesa render node for --mesa-pci'
+    [[ -r $device/device ]] || die 2 'missing Mesa PCI device ID'
+    mesa_device=$(<"$device/device")
+    [[ $mesa_device =~ ^0x[0-9a-f]{4}$ ]] || die 2 'invalid Mesa PCI device ID'
+    # GLX_MESA_query_renderer identifies the model, not the PCI address.
+    for node in /sys/bus/pci/devices/*/drm/renderD*; do
+        other=${node%/drm/*}
+        [[ $other != "$device" && -c /dev/dri/${node##*/} && -r $other/vendor && -r $other/device ]] || continue
+        if [[ $(<"$other/vendor") == "$mesa_vendor" && $(<"$other/device") == "$mesa_device" ]]; then
+            die 2 'cannot verify Mesa PCI address: multiple render nodes have identical vendor/device IDs'
+        fi
+    done
+fi
+
+DATA=$home/.local/share/fusion-omarchy
+EXCHANGE=$home/Fusion-Omarchy
+if [[ $base ]]; then DATA=$base/data; EXCHANGE=$base/exchange; fi
+for path in "$DATA" "$EXCHANGE"; do
+    [[ -d $path && ! -L $path && $path != *:* && $(stat -c %u -- "$path") == "$uid" &&
+       $(realpath -e -- "$path") == "$path" ]] || die 2 "$path must be a real directory owned by $user"
+done
+
+if [[ $disp || $action == start || $action == install || $action == diag ]]; then
+    [[ $disp ]] || die 2 'invalid --display'
+    number=${disp#:}
+    target=/tmp/.X11-unix/X${number%%.*}
+    socket=$target
+    # Hyprland also listens on X<N>_ when the primary socket has been unlinked.
+    if [[ ! -e $socket && ! -L $socket ]]; then socket=${target}_; fi
+    # Xorg can be root-owned; the local user's XWayland is typically not.
+    [[ -S $socket && ! -L $socket && $(realpath -e "$socket") == "$socket" ]] ||
+        die 2 "no X socket for $disp"
+    owner=$(stat -c %u "$socket")
+    [[ $owner == "$uid" || $owner == 0 ]] || die 2 "no X socket for $disp owned by $user or root"
+fi
+
+# No caller-controlled Docker config, context, credentials, plugins or build environment.
+docker_cmd() {
+    if (( dry )); then
+        printf '%s\n' docker "$@"
+    else
+        env -i PATH=/usr/bin HOME=/root /usr/bin/docker --host unix:///var/run/docker.sock "$@"
+    fi
+}
+
+owned_container() {
+    # Resolve once, validate the purpose and owner, then act only on the immutable ID.
+    local record
+    record=$(docker_cmd container ls --all --no-trunc --filter "name=^/${NAME}$" \
+        --format '{{.ID}} {{.Label "io.github.lvmiller.fusion-omarchy.uid"}} {{.State}}') || die 1 'cannot query system Docker'
+    cid='' state=stopped
+    [[ -n $record ]] || return 0
+    [[ $record =~ ^([0-9a-f]{64})\ ([0-9]+)\ ([a-z]+)$ && ${BASH_REMATCH[2]} == "$uid" ]] ||
+        die 1 'container name collision or unknown owner'
+    cid=${BASH_REMATCH[1]} state=${BASH_REMATCH[3]}
+}
+
+# Do not reuse an unrelated local tag or mistake an unreachable daemon for a clean stop.
+image_state=missing
+if (( ! dry )) && [[ $action != check-stopped && $action != stop ]]; then
+    image_id=$(docker_cmd image ls -q --no-trunc "$IMAGE") || die 1 'cannot query system Docker'
+    if [[ $image_id ]]; then
+        [[ $image_id =~ ^sha256:[a-f0-9]{64}$ ]] || die 1 'ambiguous image ID'
+        marker=$(docker_cmd image inspect --format '{{index .Config.Labels "io.github.lvmiller.fusion-omarchy"}}' "$image_id") || die 1 'cannot inspect image'
+        [[ $marker == "$IMAGE" ]] || die 1 'refusing to overwrite or launch an unrelated image'
+        image_state=present
+    elif [[ $action != build && $action != status ]]; then
+        die 1 'image missing; run fusion-omarchy build'
+    fi
+fi
+
+case $action in
+    build)
+        if (( ! dry )); then owned_container; [[ ! $cid ]] || die 3 'close Fusion first'; fi
+        docker_cmd build --pull --label "$LABEL=$IMAGE" -t "$IMAGE" -f "$BUILD_DIR/Containerfile" "$BUILD_DIR"
+        exit 0 ;;
+    stop)
+        if (( dry )); then docker_cmd stop -t 15 "$NAME"; exit 0; fi
+        owned_container
+        if [[ $state == running ]]; then docker_cmd stop -t 15 "$cid"
+        elif [[ $cid ]]; then die 3 'unexpected container state; inspect manually'; fi
+        exit 0 ;;
+    check-stopped)
+        query=(container ls --all --filter "name=^/${NAME}$" --format '{{.State}}')
+        if (( dry )); then docker_cmd "${query[@]}"; exit 0; fi
+        state=$(docker_cmd "${query[@]}") || die 1 'cannot verify container state'
+        case $state in
+            ''|exited) exit 0 ;;
+            *) die 1 'fusion container is active or is in an unexpected state; stop it first' ;;
+        esac ;;
+    status)
+        if (( dry )); then
+            docker_cmd image inspect "$IMAGE"
+            docker_cmd container inspect -f '{{.State.Running}}' "$NAME"
+        else
+            owned_container
+            printf 'image: %s\ncontainer: %s\n' "$image_state" "$state"
+        fi
+        exit 0 ;;
+    start|install)
+        if (( ! dry )); then
+            owned_container
+            if [[ $cid ]]; then
+                [[ $action == start && $state == running ]] || die 3 'Fusion container already exists; close it first'
+                echo 'fusion: already running'
+                exit 0
+            fi
+        fi ;;
+esac
+
+runtime=${image_id:-$IMAGE}
+common=(--pull=never --init --hostname fusion --user "$uid:$gid" --label "$LABEL.uid=$uid")
+declare -A groups=()
+for node in /dev/dri/*; do
+    [[ -c $node ]] || continue
+    group=$(stat -c %g "$node")
+    if [[ ! ${groups[$group]+set} ]]; then
+        common+=(--group-add "$group")
+        groups[$group]=1
+    fi
+done
+if [[ -d /dev/dri ]]; then common+=(--device /dev/dri); fi
+if [[ $gpu == nvidia ]]; then
+    (( dry )) || [[ -c /dev/nvidiactl ]] || die 2 'NVIDIA driver not available; check fusion-omarchy doctor'
+    capabilities=graphics,display,utility
+    common+=(--gpus "all,\"capabilities=$capabilities\""
+        -e "NVIDIA_DRIVER_CAPABILITIES=$capabilities"
+        -e __NV_PRIME_RENDER_OFFLOAD=1 -e __GLX_VENDOR_LIBRARY_NAME=nvidia
+        -e __VK_LAYER_NV_optimus=NVIDIA_only)
+elif [[ $mesa_pci ]]; then
+    common+=(-e "DRI_PRIME=pci-${mesa_pci//[:.]/_}" -e MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1
+        -e "FUSION_MESA_PCI_ID=${mesa_vendor#0x}:${mesa_device#0x}")
+elif (( ! dry )) && [[ ! -d /dev/dri ]]; then
+    die 2 'no /dev/dri for Mesa; check fusion-omarchy doctor'
+fi
+if [[ $qt ]]; then common+=(-e "FUSION_QT=$qt"); fi
+if [[ $xauth ]]; then common+=(-e "XAUTHORITY=/data/run/$xauth"); fi
+if [[ -c /dev/ntsync ]]; then common+=(--device /dev/ntsync); fi
+common+=(--cap-drop ALL --security-opt no-new-privileges --ipc host --ulimit nofile=524288:524288
+    -e "DISPLAY=$disp" -v "$socket:$target:ro" -v /etc/localtime:/etc/localtime:ro
+    -v "$DATA:/data" -v "$EXCHANGE:/exchange")
+# Probe the same image and graphics arguments before starting Wine. Keep
+# probe output off stdout because the launcher reads the detached container ID.
+probe_failed() {
+    local hint=''
+    if [[ $gpu == nvidia ]]; then hint=' Try FUSION_GPU=mesa with a supported AMD or Intel GPU.'; fi
+    die "$1" "GPU preflight failed; see the diagnostic above.$hint"
+}
+if [[ $action == install || $action == start ]]; then
+    docker_cmd run --rm "${common[@]}" "$runtime" /opt/fusion/bin/container-diag >&2 || probe_failed "$?"
+fi
+case $action in
+    install)
+        tty=()
+        if [[ -t 0 && -t 1 ]]; then tty=(-t); fi
+        docker_cmd run --rm -i "${tty[@]}" --name "$NAME" "${common[@]}" "$runtime" /opt/fusion/bin/container-install ;;
+    start)
+        common+=(-e "FUSION_DPI=$dpi")
+        if [[ $desktop ]]; then common+=(-e "FUSION_DESKTOP=$desktop"); fi
+        docker_cmd run -d --rm --name "$NAME" "${common[@]}" "$runtime" /opt/fusion/bin/container-main ;;
+    diag)
+        docker_cmd run --rm -i --name "$NAME-diag" "${common[@]}" "$runtime" /opt/fusion/bin/container-diag || probe_failed "$?" ;;
+esac

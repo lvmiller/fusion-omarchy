@@ -1,0 +1,7 @@
+#!/usr/bin/bash
+set -euo pipefail
+umask 077
+[[ $# == 1 && $1 =~ ^https://[^[:space:][:cntrl:]]+$ && ${#1} -le 8192 ]] || exit 1
+# Browser requests may include account data. Do not log or interpolate them.
+[[ -p /data/run/open-url && ! -L /data/run/open-url ]] || exit 1
+printf '%s\n' "$1" | timeout 5 bash -c 'cat > /data/run/open-url' || exit 1

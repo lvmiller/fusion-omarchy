@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-16"?>
+<OptionGroups>
+  <BootstrapOptionsGroup SchemaVersion="2" UserName="Bootstrap">
+    <driverOptionId UserName="Graphics driver" Value="VirtualDeviceGLCore"/>
+  </BootstrapOptionsGroup>
+  <CompatibilityGroup SchemaVersion="2" UserName="Compatibility">
+    <graphicsApiOptionId UserName="Qt Rendering Hardware Interface API" Value="OpenGL"/>
+    <ChromiumGraphicsBackend UserName="Chromium Graphics Backend" Value="gles"/>
+  </CompatibilityGroup>
+</OptionGroups>

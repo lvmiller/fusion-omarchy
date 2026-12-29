@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Fusion sign-in handler
+Exec=@BIN@ login %u
+MimeType=x-scheme-handler/adskidmgr;
+NoDisplay=true
+Terminal=false
+Type=Application

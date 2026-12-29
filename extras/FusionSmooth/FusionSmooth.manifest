@@ -1,0 +1,9 @@
+{
+    "autodeskProduct": "Fusion",
+    "type": "script",
+    "author": "Fusion on Omarchy",
+    "description": {"": "Manual test for Fusion 2707.1.23: stop or restart Autodesk System Modeler for this session only. Run from Home with all documents closed."},
+    "version": "1.0.0",
+    "supportedOS": "windows",
+    "editEnabled": true
+}

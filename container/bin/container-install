@@ -1,0 +1,148 @@
+#!/usr/bin/bash
+set -euo pipefail
+# shellcheck source=container/bin/fusion-lib.sh
+source /opt/fusion/bin/fusion-lib.sh
+log_to install
+mkdir -p "$STAMPS" /data/cache
+userdir=$WINEPREFIX/drive_c/users/fusion
+export W_CACHE=/data/cache/winetricks
+
+step() {
+    local name=$1
+    shift
+    if [[ ! -f $STAMPS/$name ]]; then
+        echo "install: $name"
+        "$@"
+        touch "$STAMPS/$name"
+    fi
+}
+
+prefix() {
+    timeout 600 wineboot -i
+    wineserver -w
+    [[ -d $WINEPREFIX/drive_c/windows/mono ]] || { echo 'install: wine-mono missing'; exit 1; }
+}
+
+override() {
+    wine reg add 'HKCU\Software\Wine\DllOverrides' /v "$1" /t REG_SZ /d "$2" /f
+}
+
+dxvk() {
+    local dll name
+    cp -f /opt/dxvk/x64/*.dll "$WINEPREFIX/drive_c/windows/system32/"
+    cp -f /opt/dxvk/x32/*.dll "$WINEPREFIX/drive_c/windows/syswow64/"
+    for dll in /opt/dxvk/x64/*.dll; do
+        name=${dll##*/}
+        override "${name%.dll}" native
+    done
+}
+
+documents() {
+    local docs=$userdir/Documents
+    if [[ -L $docs ]]; then
+        unlink "$docs"
+    elif [[ -d $docs ]] && ! rmdir --ignore-fail-on-non-empty "$docs"; then
+        return 1
+    fi
+    if [[ -e $docs ]]; then
+        echo 'install: Documents not empty, not linked to /exchange'
+    else
+        ln -s /exchange "$docs"
+    fi
+}
+
+fetch_checked() {
+    local label=$1 url=$2 sha=$3 file=$4 dir=${4%/*} part
+    if [[ $(realpath -m -- "$dir") != "$dir" ]]; then
+        echo "install: redirected cache directory for $label; stop and inspect locally" >&2
+        exit 1
+    fi
+    mkdir -p -- "$dir"
+    if [[ ! -e $file && ! -L $file ]]; then
+        part=$(mktemp "$dir/.download.XXXXXXXXXX")
+        if ! curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+                --connect-timeout 30 --speed-limit 1024 --speed-time 120 -o "$part" "$url"; then
+            rm -f -- "$part"
+            echo "install: $label download failed; check the connection and reviewed source" >&2
+            exit 1
+        fi
+        if ! printf '%s  %s\n' "$sha" "$part" | sha256sum -c --status -; then
+            rm -f -- "$part"
+            echo "install: $label checksum changed. Stop and check the repository for a reviewed update." >&2
+            exit 1
+        fi
+        mv -nT -- "$part" "$file"
+    fi
+    if [[ ! -f $file || -L $file ]] || ! printf '%s  %s\n' "$sha" "$file" | sha256sum -c --status -; then
+        echo "install: unsafe cache or $label checksum mismatch. Preserve it for inspection; do not bypass verification." >&2
+        exit 1
+    fi
+}
+
+prerequisite() {
+    # The pinned Winetricks verb accepts any nonempty WebView2 bootstrapper,
+    # and starts at HTTP for the service pack containing atmlib. Supply their
+    # exact cache entries over HTTPS before running either verb as the user.
+    case $1 in
+        webview2)
+            fetch_checked 'WebView2 bootstrapper' \
+                'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/63f5c9e2-3ccf-47c3-88cc-36a62477a1c5/MicrosoftEdgeWebview2Setup.exe' \
+                63e5bf691a7ef836950a28ab98dca63a0572bdadabe15a69588e61cf7f1812a1 \
+                "$W_CACHE/webview2/MicrosoftEdgeWebview2Setup.exe" ;;
+        atmlib)
+            fetch_checked 'atmlib source' 'https://x3270.bgp.nu/download/specials/W2KSP4_EN.EXE' \
+                167bb78d4adc957cc39fb4902517e1f32b1e62092353be5f8fb9ee647642de7e \
+                "$W_CACHE/win2ksp4/W2KSP4_EN.EXE" ;;
+    esac
+    timeout 1800 winetricks "$1"
+}
+
+install_fusion() {
+    local file='/data/cache/Fusion Admin Install.exe'
+    fetch_checked 'Autodesk installer' 'https://dl.appstreaming.autodesk.com/production/installers/Fusion%20Admin%20Install.exe' \
+        4500c5430cf2a29781c865dcff1f044fbc6a33bdab94d5ba808488d147c170e6 "$file"
+    timeout 3600 wine "$file"
+    wineserver -w
+    verify_vendor
+}
+
+verify_vendor() {
+    if ! find_launcher_dir >/dev/null || ! find_idmgr >/dev/null || ! has_modeler; then
+        echo "install: Fusion files not found under $PROD"
+        exit 1
+    fi
+}
+
+graphics() {
+    local dir file temp
+    for dir in "$userdir"/AppData/{Roaming,Local}/'Autodesk/Neutron Platform/Options'; do
+        mkdir -p "$dir"
+        file=$dir/NMachineSpecificOptions.xml
+        if [[ ! -e $file && ! -L $file ]]; then
+            temp=$(mktemp "$dir/.options.XXXXXXXXXX")
+            iconv -f UTF-8 -t UTF-16 /opt/fusion/share/NMachineSpecificOptions.xml > "$temp"
+            mv -nT -- "$temp" "$file"
+        fi
+    done
+}
+
+step prefix prefix
+# The desktop owner must see and decide any third-party prompts. Do not
+# silently accept a license, retry a declined verb or fetch unrelated fonts.
+for verb in webview2 msxml6 atmlib d3dx11_43 d3dcompiler_42; do
+    step "$verb" prerequisite "$verb"
+done
+step fonts timeout 3600 winetricks corefonts tahoma
+step win11 winetricks win11
+step dxvk dxvk
+step overrides override bcp47langs ''
+step documents documents
+step fusion install_fusion
+# A previous step can survive a crash or a partial vendor update. Recheck the
+# actual deployment before reporting completion, including on a resumed run.
+verify_vendor
+step graphics graphics
+receipt=$(mktemp "$STAMPS/.installed.XXXXXXXXXX")
+printf 'wine=11.19-staging-wow64 dxvk=3.1.1 date=%s\n' "$(date -Iseconds)" > "$receipt"
+mv -T -- "$receipt" "$STAMPS/installed"
+echo 'install: complete'

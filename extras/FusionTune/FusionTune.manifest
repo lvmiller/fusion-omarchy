@@ -1,0 +1,9 @@
+{
+    "autodeskProduct": "Fusion",
+    "type": "script",
+    "author": "Fusion on Omarchy",
+    "description": {"": "Manual graphics profiles. Q: instant views. L: instant views and lighter shading. R: all three effects on. Requires Custom graphics."},
+    "version": "1.0.0",
+    "supportedOS": "windows",
+    "editEnabled": true
+}

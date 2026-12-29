@@ -1,0 +1,123 @@
+#!/usr/bin/bash
+set -euo pipefail
+export LC_ALL=C
+umask 077
+runtime=$(mktemp -d /tmp/fusion-runtime.XXXXXXXXXX)
+export XDG_RUNTIME_DIR=$runtime
+trap 'rmdir -- "$runtime" 2>/dev/null || :' EXIT
+stack=any
+expected=''
+id
+wine --version
+if [[ -d /dev/dri ]]; then ls -l /dev/dri; fi
+if [[ -n ${NVIDIA_DRIVER_CAPABILITIES:-} ]]; then
+    stack=nvidia
+    echo 'GPU request: NVIDIA PRIME render offload'
+    command -v nvidia-smi >/dev/null || { echo 'diag: NVIDIA Container Toolkit did not inject its utilities' >&2; exit 1; }
+    nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+elif [[ -n ${DRI_PRIME:-} ]]; then
+    stack=mesa
+    expected=${FUSION_MESA_PCI_ID:-}
+    [[ $expected =~ ^(1002|8086):[0-9a-f]{4}$ ]] || {
+        echo 'diag: missing or invalid Mesa PCI identity from helper' >&2
+        exit 1
+    }
+    printf 'GPU request: Mesa %s (PCI ID %s)\n' "$DRI_PRIME" "$expected"
+fi
+# Wine loads XComposite dynamically. glxinfo alone succeeds without it.
+if [[ ! -r /usr/lib/libXcomposite.so.1 ]]; then
+    echo 'diag: libXcomposite.so.1 missing; Fusion child windows cannot render' >&2
+    exit 1
+fi
+extensions=$(xdpyinfo -queryExtensions) || {
+    echo 'diag: cannot open the X display; check DISPLAY, XAUTHORITY and xauth on the host' >&2
+    exit 1
+}
+if ! grep -E '^[[:space:]]+Composite[[:space:]]' <<< "$extensions"; then
+    echo 'diag: X server does not advertise Composite' >&2
+    exit 1
+fi
+gl=$(glxinfo -B) || {
+    echo 'diag: glxinfo -B failed' >&2
+    exit 1
+}
+grep -E 'OpenGL (vendor|renderer) string|core profile version|^[[:space:]]+(Vendor|Device|Accelerated):' <<< "$gl" || :
+renderer=$(sed -n 's/^OpenGL renderer string:[[:blank:]]*//p' <<< "$gl")
+if [[ -z $renderer || $renderer == *$'\n'* ]]; then
+    echo 'diag: glxinfo -B did not report a single OpenGL renderer' >&2
+    exit 1
+fi
+case ${renderer,,} in
+    *llvmpipe*|*softpipe*|*swrast*|*'software rasterizer'*)
+        echo 'diag: software OpenGL renderer; check the GPU driver and device permissions' >&2
+        exit 1 ;;
+esac
+if [[ $stack == nvidia ]]; then
+    vendor=$(sed -n 's/^OpenGL vendor string:[[:blank:]]*//p' <<< "$gl")
+    if [[ $vendor != 'NVIDIA Corporation' || ! $renderer =~ ^(NVIDIA|GeForce|Quadro)[[:space:]]+[^[:space:]] ]]; then
+        echo 'diag: OpenGL vendor and renderer do not confirm NVIDIA offload' >&2
+        exit 1
+    fi
+elif [[ $stack == mesa ]]; then
+    # Only accept the ID pair from a single accelerated GLX renderer record.
+    actual=$(awk '
+        function id(token) {
+            if (token !~ /^\(0x[[:xdigit:]]+\)$/ || length(token) > 8) return ""
+            token=tolower(substr(token, 4, length(token)-4))
+            return substr("0000", 1, 4-length(token)) token
+        }
+        /^Extended renderer info \(GLX_MESA_query_renderer\):[[:space:]]*$/ { blocks++; block=1; next }
+        /^[^[:space:]]/ { block=0 }
+        block && $1=="Vendor:" { vendors++; vendor=id($NF) }
+        block && $1=="Device:" { devices++; device=id($NF) }
+        block && $1=="Accelerated:" { flags++; accelerated=$2 }
+        END {
+            if (blocks==1 && vendors==1 && devices==1 && flags==1 && accelerated=="yes" && vendor!="" && device!="")
+                print vendor ":" device
+        }
+    ' <<< "$gl")
+    if [[ $actual != "$expected" ]]; then
+        printf 'diag: Mesa OpenGL expected PCI ID %s; GLX_MESA_query_renderer reported %s\n' "$expected" "${actual:-no verifiable accelerated identity}" >&2
+        exit 1
+    fi
+fi
+vk=$(vulkaninfo --summary) || {
+    echo 'diag: vulkaninfo --summary failed; check Vulkan driver and device access' >&2
+    exit 1
+}
+# Vulkan reports enumeration. Keep type, vendor and device within each GPU
+# record. The Mesa selector also requests that only its adapter be exposed.
+echo 'Vulkan device enumeration (vulkaninfo --summary):'
+if ! awk -v stack="$stack" -v expected="$expected" '
+    function id(value) {
+        value=tolower(value)
+        if (value !~ /^0x[0-9a-f]+$/) return ""
+        sub(/^0x0*/, "", value)
+        if (length(value)>4) return ""
+        return substr("0000", 1, 4-length(value)) value
+    }
+    function check() {
+        if (!records || types!=1 || type !~ /^(INTEGRATED_GPU|DISCRETE_GPU)$/) return
+        if (stack=="any") { matches++; return }
+        if (vendors!=1 || devices!=1 || vendor=="" || device=="") return
+        if (stack=="nvidia" && vendor=="10de" && type=="DISCRETE_GPU") matches++
+        if (stack=="mesa" && vendor ":" device == expected) matches++
+    }
+    /^[[:space:]]*GPU[0-9]+:[[:space:]]*$/ {
+        check(); records++; vendors=devices=types=0; vendor=device=type=""; print; next
+    }
+    records && $2=="=" {
+        if ($1 ~ /^(vendorID|deviceID|deviceType|deviceName|driverName)$/) print
+        if ($1=="vendorID") { vendors++; vendor=(NF==3 ? id($3) : "") }
+        if ($1=="deviceID") { devices++; device=(NF==3 ? id($3) : "") }
+        if ($1=="deviceType") { types++; type=(NF==3 ? $3 : ""); sub(/^(VK_)?PHYSICAL_DEVICE_TYPE_/, "", type) }
+    }
+    END { check(); exit !(matches && (stack!="mesa" || records==1)) }
+' <<< "$vk"; then
+    case $stack in
+        nvidia) echo 'diag: Vulkan did not enumerate a discrete NVIDIA GPU (vendor 10de)' >&2 ;;
+        mesa) echo "diag: Vulkan must expose only the requested hardware PCI ID $expected" >&2 ;;
+        any) echo 'diag: Vulkan reported no integrated or discrete GPU' >&2 ;;
+    esac
+    exit 1
+fi

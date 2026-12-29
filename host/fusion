@@ -1,0 +1,476 @@
+#!/usr/bin/bash
+set -euo pipefail
+umask 077
+DATA=$HOME/.local/share/fusion-omarchy
+EXCHANGE=$HOME/Fusion-Omarchy
+RUN=$DATA/run
+LOGS=$DATA/logs
+HELPER=/usr/lib/fusion-omarchy/fusion-dockerctl
+GUI=0
+auth_file=''
+
+settings() {
+    local script=${BASH_SOURCE[0]}
+    if [[ $script != */* ]]; then script=$(command -v -- "$script"); fi
+    local dir=${script%/*}
+    local tool=/usr/lib/fusion-omarchy/fusion-settings.py
+    if [[ ${script##*/} != fusion-omarchy ]]; then tool=$dir/fusion-settings.py; fi
+    /usr/bin/python3 -IB "$tool" "$@"
+}
+
+die() {
+    printf '%s\n' "$2" >&2
+    notify-send -u critical Fusion "$2" 2>/dev/null || :
+    exit "$1"
+}
+
+require_setup() {
+    # Only install.sh reserves data. An early menu click must not create
+    # unrecognized state that would prevent the owner from resuming setup.
+    local marker=$DATA/.setup-owner
+    if [[ ! -O $DATA || ! -f $marker || ! -O $marker || -L $marker ||
+          $(realpath -e -- "$marker") != "$marker" || $(stat -c %a -- "$DATA") != 700 ||
+          $(stat -c %h -- "$marker") != 1 ]] || ! cmp -s -- "$marker" - <<<'fusion-omarchy:1'; then
+        die 3 'fusion: setup not recognized; run bash ./install.sh --check in your reviewed checkout'
+    fi
+}
+
+ensure_dirs() {
+    local path pipe
+    require_setup
+    [[ $HOME == /* && -d $HOME && -O $HOME && $(realpath -e -- "$HOME") == "$HOME" ]] ||
+        die 1 'fusion: use your own local, non-symlinked home directory'
+    for path in "$HOME/.local" "$HOME/.local/share" "$DATA" "$DATA"/{prefix,home,cache,logs,run} "$EXCHANGE"; do
+        if [[ ! -e $path && ! -L $path ]]; then mkdir -p -- "$path"; fi
+        [[ -d $path && ! -L $path && -O $path ]] || die 1 'fusion: unsafe or redirected data directory'
+    done
+    [[ $(stat -c %a -- "$DATA") == 700 && $(stat -c %a -- "$RUN") == 700 ]] ||
+        die 1 'fusion: private data and run directories must be mode 0700'
+    for pipe in "$RUN/open-url" "$RUN/login"; do
+        if [[ ! -p $pipe || -L $pipe ]]; then
+            [[ ! -e $pipe && ! -L $pipe ]] || die 1 'fusion: unexpected file in place of a relay pipe'
+            mkfifo -m 600 "$pipe"
+        fi
+        [[ -O $pipe && $(stat -c %a -- "$pipe") == 600 ]] || die 1 'fusion: unsafe relay pipe'
+    done
+}
+
+helper() {
+    # Only the packaged, root-owned helper needs elevation. Never install a sudoers rule.
+    if (( GUI )); then
+        /usr/bin/pkexec "$HELPER" "$@" || die "$?" 'fusion: launch not authorized or failed; try fusion-omarchy launch in a terminal'
+    else
+        /usr/bin/sudo -- "$HELPER" "$@" || die "$?" "fusion: $1 failed; check the terminal for details"
+    fi
+}
+
+alive() {
+    local mtime
+    mtime=$(stat -c %Y "$RUN/container.alive" 2>/dev/null) || return 1
+    (( EPOCHSECONDS >= mtime && EPOCHSECONDS - mtime <= 30 ))
+}
+
+display_socket() {
+    [[ ${DISPLAY:-} =~ ^:([0-9]{1,4})([.][0-9]{1,2})?$ ]] || return 1
+    printf '/tmp/.X11-unix/X%s\n' "${BASH_REMATCH[1]}"
+}
+
+cleanup_auth() {
+    if [[ -n $auth_file ]]; then rm -f -- "$auth_file"; fi
+}
+
+prepare_auth() {
+    local source=${XAUTHORITY:-$HOME/.Xauthority}
+    auth_file=''
+    if [[ -z ${XAUTHORITY:-} && ! -e $source ]]; then return 0; fi
+    [[ -f $source && -r $source ]] || die 1 'fusion: XAUTHORITY is not a readable file'
+    command -v xauth >/dev/null || die 1 'fusion: install xauth to access this display'
+    auth_file=$(mktemp "$RUN/Xauthority.XXXXXXXXXX")
+    # The container hostname differs. Change the family of this display's
+    # records only. Never pass cookie bytes in command arguments or logs.
+    if ! xauth -i -f "$source" nlist "$DISPLAY" 2>/dev/null | sed 's/^..../ffff/' |
+            xauth -f "$auth_file" nmerge - 2>/dev/null; then
+        cleanup_auth
+        die 1 'fusion: could not prepare the X11 authorization record'
+    fi
+    if [[ ! -s $auth_file ]]; then
+        cleanup_auth
+        auth_file=''
+        [[ -z ${XAUTHORITY:-} ]] || die 1 'fusion: no record for DISPLAY in XAUTHORITY'
+    fi
+}
+
+nvidia_available() {
+    local buses bus device driver
+    [[ -c /dev/nvidiactl ]] || return 1
+    command -v nvidia-container-cli >/dev/null || return 1
+    buses=$(timeout 5 nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null) || return 1
+    while IFS= read -r bus; do
+        # nvidia-smi normally pads the PCI domain to eight hex digits.
+        [[ ${bus,,} =~ ^(0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f][.][0-7])$ ]] || continue
+        device=/sys/bus/pci/devices/${BASH_REMATCH[2]}
+        [[ -r $device/class && $(<"$device/class") == 0x03???? ]] || continue
+        driver=$(readlink "$device/driver") || continue
+        [[ ${driver##*/} == nvidia ]] && return 0
+    done <<< "$buses"
+    return 1
+}
+
+# vulkaninfo identifies device types by model. Join those IDs to kernel PCI
+# devices, never by display names, enumeration order or the boot VGA flag.
+mesa_types() {
+    local summary
+    summary=$(env -u DISPLAY -u WAYLAND_DISPLAY -u DRI_PRIME -u MESA_VK_DEVICE_SELECT \
+        LC_ALL=C timeout 8 vulkaninfo --summary 2>/dev/null) || return 1
+    awk '
+        function emit() {
+            if (gpu && vendor ~ /^0x[0-9a-f]+$/ && id ~ /^0x[0-9a-f]+$/ && type)
+                print vendor, id, type
+        }
+        /^GPU[0-9]+:[[:space:]]*$/ { emit(); gpu=1; vendor=id=type=""; next }
+        $1 == "vendorID" && $2 == "=" { vendor=tolower($3) }
+        $1 == "deviceID" && $2 == "=" { id=tolower($3) }
+        $1 == "deviceType" && $2 == "=" && NF == 3 {
+            type=$3; sub(/^(VK_)?PHYSICAL_DEVICE_TYPE_/, "", type)
+        }
+        END { emit() }
+    ' <<< "$summary"
+}
+
+select_gpu() {
+    local mode node device bdf vendor id type key i best='' best_model='' rank best_rank=0 unresolved=0
+    local -a addresses=() models=()
+    local -A types=()
+    if (( $# )); then mode=$1; else mode=$(settings gpu) || return $?; fi
+    case $mode in
+        auto|nvidia)
+            if nvidia_available; then echo nvidia; return; fi
+            if [[ $mode == nvidia ]]; then
+                echo 'fusion: NVIDIA offload unavailable; check the proprietary driver, nvidia-smi and NVIDIA Container Toolkit' >&2
+                return 1
+            fi
+            if [[ -c /dev/nvidiactl ]]; then
+                echo 'fusion: NVIDIA offload checks failed; looking for an AMD or Intel Mesa GPU' >&2
+            fi ;;
+        mesa) ;;
+        *) echo 'fusion: FUSION_GPU must be auto, mesa or nvidia' >&2; return 2 ;;
+    esac
+    for node in /sys/class/drm/renderD*; do
+        [[ -c /dev/dri/${node##*/} ]] || continue
+        device=$(readlink -e "$node/device") || continue
+        bdf=${device##*/}
+        [[ $bdf =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f][.][0-7]$ && -r $device/vendor && -r $device/device ]] || continue
+        vendor=$(<"$device/vendor")
+        id=$(<"$device/device")
+        [[ ( $vendor == 0x1002 || $vendor == 0x8086 ) && $id =~ ^0x[0-9a-f]{4}$ ]] || continue
+        addresses+=("$bdf")
+        models+=("$vendor:$id")
+    done
+    if (( ${#addresses[@]} == 0 )); then
+        echo 'fusion: no supported AMD/Intel Mesa render node or available NVIDIA offload' >&2
+        return 1
+    fi
+    if (( ${#addresses[@]} == 1 )); then
+        printf 'mesa %s\n' "${addresses[0]}"
+        return
+    fi
+    while read -r vendor id type; do
+        printf -v key '0x%04x:0x%04x' "$vendor" "$id"
+        if [[ ${types[$key]:-$type} == "$type" ]]; then types[$key]=$type; else types[$key]=ambiguous; fi
+    done < <(mesa_types)
+    for i in "${!addresses[@]}"; do
+        type=${types[${models[i]}]:-unknown}
+        case $type in
+            DISCRETE_GPU) rank=2 ;;
+            INTEGRATED_GPU) rank=1 ;;
+            CPU|VIRTUAL_GPU) continue ;;
+            *) unresolved=1; continue ;;
+        esac
+        bdf=${addresses[i]}
+        if (( rank > best_rank )) || { (( rank == best_rank )) && [[ $bdf < $best ]]; }; then
+            best=$bdf
+            best_model=${models[i]}
+            best_rank=$rank
+        fi
+    done
+    if (( unresolved && best_rank < 2 )); then
+        echo 'fusion: cannot distinguish the Mesa GPUs; check host vulkaninfo --summary for their PCI IDs and device types' >&2
+        return 1
+    fi
+    [[ $best ]] || { echo 'fusion: no physical Mesa GPU candidate' >&2; return 1; }
+    # The container can verify a PCI model, not a bus address. Mirror the
+    # helper's refusal here, before installing packages or building the image.
+    for i in "${!addresses[@]}"; do
+        if [[ ${addresses[i]} != "$best" && ${models[i]} == "$best_model" ]]; then
+            echo 'fusion: cannot verify the Mesa selection: identical vendor/device IDs' >&2
+            return 1
+        fi
+    done
+    printf 'mesa %s\n' "$best"
+}
+
+default_dpi() {
+    local scale=${GDK_SCALE:-${QT_SCALE_FACTOR:-}} dpi=''
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
+        scale=$(hyprctl monitors -j 2>/dev/null | jq -er 'first(.[] | select(.focused) | .scale)') || scale=''
+    fi
+    if [[ $scale =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        dpi=$(LC_ALL=C awk -v s="$scale" 'BEGIN {print int(s*96+0.5)}')
+    elif command -v xrdb >/dev/null; then
+        dpi=$(xrdb -query 2>/dev/null | awk '$1=="Xft.dpi:" {print int($2+0.5); exit}') || dpi=''
+    fi
+    [[ $dpi =~ ^[0-9]{1,4}$ ]] || dpi=96
+    echo "$((dpi < 96 ? 96 : dpi > 384 ? 384 : dpi))"
+}
+
+# No sudo, installation, credential copies or daemon mutations during preflight.
+doctor() {
+    local bad=0 cmd socket gpu auth=${XAUTHORITY:-$HOME/.Xauthority}
+    printf 'System: %s; desktop: %s (%s)\n' "$(uname -sm)" "${XDG_CURRENT_DESKTOP:-unknown}" "${XDG_SESSION_TYPE:-unknown}"
+    if [[ $(uname -sm) != 'Linux x86_64' || $EUID == 0 ]]; then
+        echo 'FAIL: run as a desktop user on x86-64 Linux'; bad=1
+    fi
+    for cmd in sudo systemctl systemd-run flock xdg-mime xdg-open timeout iconv python3; do
+        if ! command -v "$cmd" >/dev/null; then echo "FAIL: missing $cmd"; bad=1; fi
+    done
+    if [[ ! -x /usr/bin/docker || ! -S /var/run/docker.sock ]]; then
+        echo 'FAIL: install Docker Engine and start its local system daemon'; bad=1
+    else
+        echo 'Docker: client and local socket present (run fusion-omarchy status after installation)'
+    fi
+    if ! systemctl --user show --property=Version --value >/dev/null 2>&1; then
+        echo 'FAIL: no systemd user manager for the browser relay'; bad=1
+    fi
+    if ! socket=$(display_socket); then
+        echo 'FAIL: DISPLAY must be local, e.g. :0; enable XWayland on Wayland'; bad=1
+    else
+        if [[ ! -e $socket && ! -L $socket ]]; then socket=${socket}_; fi
+        if [[ ! -S $socket || -L $socket || ( ! -O $socket && $(stat -c %u "$socket") != 0 ) ]]; then
+            echo 'FAIL: no local X socket owned by this user or root'; bad=1
+        elif [[ $socket != *_ ]] && command -v xdpyinfo >/dev/null && ! timeout 5 xdpyinfo >/dev/null 2>&1; then
+            echo 'FAIL: cannot connect to X; verify DISPLAY and XAUTHORITY'; bad=1
+        else
+            printf 'Display: %s; default DPI: %s\n' "$DISPLAY" "$(default_dpi)"
+        fi
+    fi
+    if [[ -n ${XAUTHORITY:-} || -e $auth ]]; then
+        if [[ ! -f $auth || ! -r $auth ]] || ! command -v xauth >/dev/null; then
+            echo 'FAIL: authenticated X session needs readable XAUTHORITY and xauth'; bad=1
+        elif [[ -n ${XAUTHORITY:-} && -n $socket ]] &&
+                ! timeout 5 xauth -i -f "$auth" nlist "$DISPLAY" 2>/dev/null | awk 'END { exit !NR }'; then
+            # Local X access alone does not prove prepare_auth can hand off a
+            # record. Consume the listing in memory; never print or copy it.
+            echo 'FAIL: authenticated X session has no usable record for DISPLAY'; bad=1
+        fi
+    fi
+    if ! settings qt >/dev/null; then
+        echo 'FAIL: invalid Qt preference'; bad=1
+    fi
+    if gpu=$(select_gpu); then
+        printf 'GPU request: %s (run fusion-omarchy diag to probe container rendering)\n' "$gpu"
+    else
+        echo 'FAIL: no GPU selected'; bad=1
+    fi
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && ! command -v bwrap >/dev/null; then
+        echo 'WARN: bubblewrap missing; the optional Hyprland panel fix may be unavailable'
+    fi
+    if (( bad == 0 )); then echo 'Host preflight passed. Run fusion-omarchy diag after building to test rendering.'; fi
+    return "$bad"
+}
+
+watch_panels() {
+    local panels=/usr/lib/fusion-omarchy/fusion-panels socket
+    local -a auth=()
+    [[ -x $panels ]] || return 0
+    socket=$(display_socket) || return 0
+    if [[ ! -S $socket && -S ${socket}_ && -O ${socket}_ && ! -L ${socket}_ ]]; then
+        command -v bwrap >/dev/null || return 0
+        if [[ -f ${XAUTHORITY:-$HOME/.Xauthority} ]]; then
+            auth=(--ro-bind "${XAUTHORITY:-$HOME/.Xauthority}" /auth --setenv XAUTHORITY /auth)
+        fi
+        exec bwrap --die-with-parent --ro-bind /usr /usr --symlink usr/lib /lib \
+            --symlink usr/lib /lib64 --dev /dev --ro-bind "${socket}_" "$socket" \
+            "${auth[@]}" --ro-bind "$panels" /fusion-panels -- /fusion-panels
+    fi
+    exec "$panels"
+}
+
+open_browser() {
+    # A browser started in the relay service would die on relay shutdown.
+    # Give the opener its own user scope. Only a fixed command goes to
+    # systemd; pass the URL as data over stdin, never as shell source.
+    exec 3>&- 9>&-
+    # shellcheck disable=SC2016
+    printf '%s\n' "$1" |
+        systemd-run --user --scope --quiet --collect --no-ask-password \
+            --description='Fusion browser' --expand-environment=no -- /usr/bin/bash -c \
+            'IFS= read -r target && exec xdg-open "$target" </dev/null' ||
+        printf '%s browser handoff failed\n' "$(date -Iseconds)" >> "$LOGS/relay.log"
+}
+
+relay() {
+    local url
+    exec 9>"$RUN/relay.lock"
+    flock -n 9 || exit 0
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then watch_panels 9>&- & fi
+    exec 3<>"$RUN/open-url"
+    while alive; do
+        if IFS= read -r -t 5 url <&3; then
+            if [[ $url =~ ^https://[^[:space:][:cntrl:]]+$ && ${#url} -le 8192 ]]; then
+                open_browser "$url" >/dev/null 2>&1 &
+            else
+                printf '%s rejected malformed browser request\n' "$(date -Iseconds)" >> "$LOGS/relay.log"
+            fi
+        fi
+    done
+}
+
+stop_relay() {
+    if systemctl --user is-active --quiet fusion-omarchy-relay; then systemctl --user stop fusion-omarchy-relay; fi
+}
+
+login() {
+    local stopped="fusion: Fusion isn't running; start Fusion, then sign in again"
+    [[ $# == 1 && $1 =~ ^adskidmgr:[^[:space:][:cntrl:]]+$ && ${#1} -le 8192 ]] || die 2 'fusion-omarchy login: not an adskidmgr: URL'
+    alive || die 1 "$stopped"
+    [[ -p $RUN/login && ! -L $RUN/login ]] || die 1 "$stopped"
+    # Only the FIFO path, never the callback, goes in the timed child's argv.
+    # shellcheck disable=SC2016
+    printf '%s\n' "$1" | timeout 5 bash -c 'cat > "$1"' _ "$RUN/login" || die 1 "$stopped"
+}
+
+lock_session() {
+    exec 8>>"$RUN/session.lock"
+    flock 8
+}
+
+start() {
+    local dpi='' desktop='' id deadline
+    local -a args=() env=(--setenv="DISPLAY=$DISPLAY")
+    while (( $# )); do
+        case $1 in
+            --dpi) [[ -n ${2:-} ]] || die 2 'fusion: missing --dpi value'; dpi=$2 ;;
+            --desktop) [[ -n ${2:-} ]] || die 2 'fusion: missing --desktop value'; desktop=$2 ;;
+            *) die 2 'usage: fusion-omarchy launch [--dpi N] [--desktop WxH]' ;;
+        esac
+        shift 2
+    done
+    [[ -n $dpi ]] || dpi=$(default_dpi)
+    if [[ $desktop ]]; then args+=(--desktop "$desktop"); fi
+    lock_session
+    local stamp=$DATA/prefix/.fusion-docker/installed
+    [[ -f $stamp && -s $stamp && -O $stamp && $(realpath -e -- "$stamp") == "$stamp" ]] ||
+        die 3 'fusion: not installed; run bash ./install.sh --check in your reviewed checkout'
+    select_display_gpu || return $?
+    id=$(helper start "${display_args[@]}" --dpi "$dpi" "${args[@]}") || exit $?
+    printf '%s\n' "$id"
+    if [[ $id =~ ^[0-9a-f]{64}$ ]]; then
+        # container-main owns this file until shutdown. On duplicate launches
+        # the temporary copy was not consumed, so the host EXIT trap removes it.
+        auth_file=''
+        stop_relay
+    fi
+    deadline=$((SECONDS + 15))
+    until alive; do
+        (( SECONDS < deadline )) || die 1 "fusion: no startup heartbeat; see 'fusion-omarchy logs'"
+        sleep 0.2
+    done
+    if [[ -n ${XAUTHORITY:-} ]]; then env+=(--setenv=XAUTHORITY); fi
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then env+=(--setenv=HYPRLAND_INSTANCE_SIGNATURE); fi
+    systemctl --user is-active --quiet fusion-omarchy-relay ||
+        systemd-run --user --quiet --collect --unit=fusion-omarchy-relay "${env[@]}" /usr/bin/fusion-omarchy __relay ||
+        systemctl --user is-active --quiet fusion-omarchy-relay || die 1 'fusion: could not start browser relay'
+}
+
+fix_counters() {
+    local file backup temp count=0
+    if alive; then die 1 'fusion: Fusion is running; stop it first'; fi
+    # Before first sign-in Fusion keeps the counters above the per-profile folders.
+    for file in "$DATA"/prefix/drive_c/users/*/AppData/Roaming/Autodesk/'Autodesk Fusion 360'/{,*/}CEROption.xml; do
+        [[ -f $file ]] || continue
+        [[ -O $file && $(realpath -e -- "$file") == "$file" ]] || die 1 'fusion: unexpected counter file'
+        backup=$(mktemp "$file.bak.XXXXXXXXXX")
+        cat -- "$file" > "$backup"
+        temp=$(mktemp "$file.new.XXXXXXXXXX")
+        if ! iconv -f UTF-16 -t UTF-8 "$backup" |
+                sed -E 's#<(SessionStartCount|SessionCleanCloseCount)>[0-9]+<#<\1>1<#g' |
+                iconv -f UTF-8 -t UTF-16 > "$temp" || ! cmp -s -- "$file" "$backup"; then
+            rm -f -- "$temp"
+            die 1 'fusion: cannot safely update the counter file'
+        fi
+        mv -T -- "$temp" "$file"
+        (( ++count ))
+    done
+    echo "fix-counters: reset $count file(s)"
+}
+
+select_display_gpu() {
+    local selection stack pci qt prefs mode
+    prefs=$(settings display) || return $?
+    if [[ ! $prefs =~ ^(software|opengl)\ ([a-z]+)$ ]]; then
+        echo 'fusion: invalid display preferences' >&2
+        return 2
+    fi
+    qt=${BASH_REMATCH[1]}
+    mode=${BASH_REMATCH[2]}
+    selection=$(select_gpu "$mode") || return $?
+    read -r stack pci <<< "$selection"
+    printf 'fusion: requesting GPU %s\n' "$selection" >&2
+    display_args+=(--gpu "$stack")
+    if [[ $pci ]]; then display_args+=(--mesa-pci "$pci"); fi
+    display_args+=(--qt "$qt")
+}
+
+action=${1:-launch}
+if (( $# )); then shift; fi
+(( EUID != 0 )) || { echo 'Run fusion-omarchy as your desktop user, never root.' >&2; exit 1; }
+if [[ $action == __desktop ]]; then GUI=1; action=launch; fi
+case $action in
+    -h|--help|help)
+        echo 'Usage: fusion-omarchy [launch|doctor|build|install|diag|status|check-stopped|stop|gpu|qt|renderer|fix-counters|logs]'
+        echo 'Run doctor before installation. See /usr/share/doc/fusion-omarchy/README.md.'
+        exit 0 ;;
+    launch|login|qt|renderer|gpu) ;;
+    *) (( $# == 0 )) || die 2 'fusion: unexpected arguments' ;;
+esac
+trap 'die "$?" "fusion: $action failed"' ERR
+case $action in
+    launch|install|diag)
+        [[ ${DISPLAY:-} ]] || die 1 'fusion: DISPLAY not set'
+        display_socket >/dev/null || die 2 'fusion: DISPLAY must be a local X11 or XWayland display'
+        ensure_dirs
+        trap cleanup_auth EXIT
+        prepare_auth
+        display_args=(--display "$DISPLAY")
+        if [[ $auth_file ]]; then display_args+=(--xauth "${auth_file##*/}"); fi ;;
+esac
+case $action in
+    __prepare) ensure_dirs ;;
+    __relay) relay ;;
+    gpu|qt|renderer)
+        if (( $# )); then require_setup; fi
+        settings "$action" "$@" || exit $? ;;
+    doctor) doctor || exit $? ;;
+    login) login "$@" ;;
+    launch) start "$@" ;;
+    install|diag)
+        if [[ $action == install ]]; then
+            lock_session
+            stamp=$DATA/prefix/.fusion-docker/installed
+            [[ ! -e $stamp && ! -L $stamp ]] ||
+                die 3 'fusion: completion record already exists; run bash ./install.sh --check in your reviewed checkout'
+        fi
+        select_display_gpu
+        helper "$action" "${display_args[@]}" ;;
+    stop)
+        lock_session
+        helper stop
+        stop_relay ;;
+    build|status|check-stopped) helper "$action" ;;
+    fix-counters) ensure_dirs; lock_session; helper check-stopped; fix_counters ;;
+    logs)
+        files=("$LOGS"/fusion-*.log)
+        [[ -f ${files[-1]} ]] || die 1 'fusion: no launch logs yet'
+        tail -n 200 -- "${files[-1]}" ;;
+    *) die 2 'Unknown command; see fusion-omarchy --help' ;;
+esac

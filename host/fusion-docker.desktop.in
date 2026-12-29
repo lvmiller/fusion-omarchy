@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Autodesk Fusion (Omarchy)
+Comment=Launch Autodesk Fusion via Docker and Wine
+Exec=@BIN@ __desktop
+Icon=applications-engineering
+Terminal=false
+Type=Application
+Categories=Graphics;Engineering;
